@@ -1,0 +1,139 @@
+
+---
+
+### 📄 server.mjs
+```js
+import http from 'http';
+import fs from 'fs';
+import path from 'path';
+import url from 'url';
+
+const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
+const PORT = process.env.PORT || 3000;
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+  res.end(typeof body === 'string' ? body : JSON.stringify(body));
+}
+
+function pickProvider(req) {
+  return (req.headers['x-provider'] || process.env.PROVIDER || 'openai').toLowerCase();
+}
+function pickKey(req, envVarName) {
+  return req.headers['x-user-api-key'] || process.env[envVarName] || '';
+}
+
+async function handleDescribe(req, res) {
+  let raw = '';
+  for await (const c of req) raw += c;
+  const { imageBase64, mimeType, prompt } = JSON.parse(raw || '{}');
+  const provider = pickProvider(req);
+  try {
+    if (provider === 'gemini') {
+      const apiKey = pickKey(req, 'GEMINI_API_KEY');
+      if (!apiKey) return send(res, 401, { error: 'Missing GEMINI_API_KEY' });
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: prompt || 'Describe this image in extreme detail…' },
+              { inline_data: { mime_type: mimeType || 'image/png', data: imageBase64 || '' } }
+            ]
+          }]
+        })
+      });
+      const txt = await r.text();
+      if (!r.ok) return send(res, r.status, { error: txt });
+      const j = JSON.parse(txt);
+      const description = j?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      return send(res, 200, { description });
+    } else {
+      const apiKey = pickKey(req, 'OPENAI_API_KEY');
+      if (!apiKey) return send(res, 401, { error: 'Missing OPENAI_API_KEY' });
+      const r = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt || 'Describe this image in extreme detail…' },
+              { type: 'image_url', image_url: { url: `data:${mimeType || 'image/png'};base64,${imageBase64 || ''}` } }
+            ]
+          }],
+          temperature: 0.2
+        })
+      });
+      const txt = await r.text();
+      if (!r.ok) return send(res, r.status, { error: txt });
+      const j = JSON.parse(txt);
+      const description = j?.choices?.[0]?.message?.content || '';
+      return send(res, 200, { description });
+    }
+  } catch (e) {
+    return send(res, 500, { error: e?.message || 'describe failed' });
+  }
+}
+
+async function handleGenerate(req, res) {
+  let raw = '';
+  for await (const c of req) raw += c;
+  const { prompt, size = '1024x1792', transparent = true } = JSON.parse(raw || '{}');
+  const provider = pickProvider(req);
+  try {
+    if (provider === 'gemini') {
+      const apiKey = pickKey(req, 'GEMINI_API_KEY');
+      if (!apiKey) return send(res, 401, { error: 'Missing GEMINI_API_KEY' });
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instances: [{ prompt }], parameters: { sampleCount: 1 } })
+      });
+      const txt = await r.text();
+      if (!r.ok) return send(res, r.status, { error: txt });
+      const j = JSON.parse(txt);
+      const b64 = j?.predictions?.[0]?.bytesBase64Encoded;
+      if (!b64) return send(res, 502, { error: 'No image bytes' });
+      return send(res, 200, { dataUrl: `data:image/png;base64,${b64}` });
+    } else {
+      const apiKey = pickKey(req, 'OPENAI_API_KEY');
+      if (!apiKey) return send(res, 401, { error: 'Missing OPENAI_API_KEY' });
+      const r = await fetch('https://api.openai.com/v1/images/generations', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-image-1', prompt, size, background: transparent ? 'transparent' : 'white' })
+      });
+      const txt = await r.text();
+      if (!r.ok) return send(res, r.status, { error: txt });
+      const j = JSON.parse(txt);
+      const b64 = j?.data?.[0]?.b64_json;
+      if (!b64) return send(res, 502, { error: 'No image bytes' });
+      return send(res, 200, { dataUrl: `data:image/png;base64,${b64}` });
+    }
+  } catch (e) {
+    return send(res, 500, { error: e?.message || 'generate failed' });
+  }
+}
+
+function serveStatic(req, res) {
+  const filePath = path.join(__dirname, 'static', 'index.html');
+  fs.readFile(filePath, (err, data) => {
+    if (err) { res.writeHead(500); res.end('Static server error'); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end(data);
+  });
+}
+
+const server = http.createServer((req, res) => {
+  const { method, url: u } = req;
+  if (method === 'POST' && u === '/api/describe') return handleDescribe(req, res);
+  if (method === 'POST' && u === '/api/generate') return handleGenerate(req, res);
+  if (method === 'GET') return serveStatic(req, res);
+  res.writeHead(404); res.end('Not found');
+});
+
+server.listen(PORT, () => console.log(`DeckCraft V26 Fixed running at http://localhost:${PORT}`));

@@ -1,0 +1,8 @@
+deckcraft_v26_fixed/
+├── package.json
+├── server.mjs
+├── .env.local.example
+├── README.md
+└── static/
+    ├── index.html
+    └── app.js
